@@ -741,7 +741,8 @@ function replanToday() {
   }
 
   if (isWorkday) {
-    addB("4:20 - 5:15 AM", "Morning Routine (Feed Dogs, 20m Stretch, Calisthenics, Coffee)", true);
+    addB("4:20 - 4:50 AM", "Morning Routine (Feed Dogs, Coffee)", true);
+    addB("4:50 - 5:15 AM", "Morning Pushups", true);
     addB("5:15 - 6:00 AM", "Commute to Work", true);
     addB("6:00 AM - 2:30 PM", "Work", true);
     addB("2:30 - 3:15 PM", "Commute Home", true);
@@ -758,7 +759,8 @@ function replanToday() {
     addB("6:35 - 7:20 PM", isAbDay ? "Evening Peloton Ride, Stretch, Ab Class & Check-In" : "Evening Peloton Ride, Stretch & 7:05 PM Check-In", true);
     addB("8:30 PM", "Wind Down & Sleep", true);
   } else if (isSat) {
-    addB("7:00 - 8:30 AM", "Off-Day Morning Routine (Feed Dogs, 20m Stretch, Calisthenics, Coffee)", true);
+    addB("7:00 - 8:00 AM", "Off-Day Morning Routine (Feed Dogs, Coffee)", true);
+    addB("8:00 - 8:30 AM", "Morning Pushups", true);
     const deepTask = pickTopTask(wx.isRainy, "deep_work", dow);
     if (deepTask) addB("8:30 AM - 12:30 PM", "4-Hr Deep Work: " + deepTask.title, false, deepTask);
     addB("12:30 - 2:00 PM", "Workshop Tidy & Project Reset", true);
@@ -772,7 +774,8 @@ function replanToday() {
     addB("8:30 PM", "Wind Down & Sleep", true);
   } else {
     // Friday or Sunday Off-Day
-    addB("7:00 - 8:30 AM", "Off-Day Morning Routine (Feed Dogs, 20m Stretch, Calisthenics, Coffee)", true);
+    addB("7:00 - 8:00 AM", "Off-Day Morning Routine (Feed Dogs, Coffee)", true);
+    addB("8:00 - 8:30 AM", "Morning Pushups", true);
     const amTask = pickTopTask(wx.isRainy, "general", dow);
     if (amTask) addB("8:30 - 11:30 AM", amTask.tier + ": " + amTask.title, false, amTask);
     addB("11:30 AM - 1:00 PM", "Daytime Buffer & Errand Prep", true);
@@ -828,13 +831,58 @@ function replanRollingWeek() {
   return replanToday();
 }
 
+function migrateMorningRoutineBlocks_(dayObj) {
+  if (!dayObj || !Array.isArray(dayObj.blocks)) return false;
+  let changed = false;
+  const hasPushupsBlock = dayObj.blocks.some(function(b) {
+    return /morning\s+pushups/i.test(String((b && b.task) || ""));
+  });
+
+  for (let i = 0; i < dayObj.blocks.length; i++) {
+    const b = dayObj.blocks[i];
+    const task = String((b && b.task) || "");
+    if (/morning\s+routine\s*\([^)]*(stretch|calisthenics)/i.test(task)) {
+      const isOffDay = /^off-day/i.test(task) || (dayObj.dayType && dayObj.dayType !== "Workday");
+      b.task = isOffDay ? "Off-Day Morning Routine (Feed Dogs, Coffee)" : "Morning Routine (Feed Dogs, Coffee)";
+      b.time = isOffDay ? "7:00 - 8:00 AM" : "4:20 - 4:50 AM";
+      changed = true;
+
+      if (!hasPushupsBlock) {
+        dayObj.blocks.splice(i + 1, 0, {
+          row: i + 2,
+          time: isOffDay ? "8:00 - 8:30 AM" : "4:50 - 5:15 AM",
+          task: "Morning Pushups",
+          completed: false,
+          recurring: true,
+          pushCount: 0,
+          backlogId: "",
+          metricKeys: []
+        });
+      }
+      break;
+    }
+  }
+
+  if (changed) {
+    dayObj.blocks.forEach(function(b, idx) { b.row = idx + 1; });
+  }
+  return changed;
+}
+
 function ensureStateHasToday(stateObj) {
   const todayKey = getLocalDateKey(new Date());
   if (!stateObj || !stateObj.days || !stateObj.days[todayKey]) {
     return replanToday();
   }
+  let dirty = false;
+  if (migrateMorningRoutineBlocks_(stateObj.days[todayKey])) {
+    dirty = true;
+  }
   if (stateObj.activeDay !== todayKey) {
     stateObj.activeDay = todayKey;
+    dirty = true;
+  }
+  if (dirty) {
     writeLiveState(stateObj);
   }
   return stateObj;
