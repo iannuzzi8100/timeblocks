@@ -554,6 +554,33 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .pace-pill {
+      font-size: 10.5px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .pace-pill.on-pace {
+      color: #34d399;
+      background: var(--green-soft);
+      border: 1px solid rgba(16, 185, 129, 0.28);
+    }
+
+    .pace-pill.ahead {
+      color: #60a5fa;
+      background: var(--accent-soft);
+      border: 1px solid rgba(59, 130, 246, 0.32);
+    }
+
+    .pace-pill.behind {
+      color: #fbbf24;
+      background: var(--amber-soft);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+    }
+
     .compact-plus-btn {
       height: 22px;
       min-width: 26px;
@@ -2259,6 +2286,87 @@
       return appState.holdConfig;
     }
 
+    const HOLD_PLANS = {
+      plank: {
+        startDate: "2026-12-01",
+        endDate: "2027-12-31",
+        startSec: 105, // 1:45
+        goalSec: 300,  // 5:00
+        stepSec: 5,
+        cadenceLabel: "+5s every 10d"
+      },
+      horse_stance: {
+        startDate: "2026-12-01",
+        endDate: "2027-12-31",
+        startSec: 80,  // 1:20
+        goalSec: 240,  // 4:00
+        stepSec: 5,
+        cadenceLabel: "+5s every 12d"
+      }
+    };
+
+    function parseUtcDateKey(dateKey) {
+      const parts = String(dateKey || "").split("-").map(Number);
+      if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+        return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+      }
+      const n = new Date();
+      return Date.UTC(n.getFullYear(), n.getMonth(), n.getDate());
+    }
+
+    function getHoldPlanStatus(key, dayKey, currentBestSec, hc) {
+      const cfg = HOLD_PLANS[key] || HOLD_PLANS.plank;
+      const goalSec = Number(key === "plank" ? (hc && hc.plankGoalSec ? hc.plankGoalSec : cfg.goalSec) : (hc && hc.horseGoalSec ? hc.horseGoalSec : cfg.goalSec));
+      const startMs = parseUtcDateKey(cfg.startDate);
+      const endMs = parseUtcDateKey(cfg.endDate);
+      const curMs = parseUtcDateKey(dayKey || getLocalTodayKey());
+      const totalDays = Math.max(1, Math.round((endMs - startMs) / 86400000));
+      const elapsedDays = Math.max(0, Math.min(totalDays, Math.floor((curMs - startMs) / 86400000)));
+
+      const totalGain = Math.max(0, goalSec - cfg.startSec);
+      const totalSteps = Math.max(1, Math.round(totalGain / cfg.stepSec));
+      const stepIndex = Math.min(totalSteps, Math.floor((elapsedDays * totalSteps) / totalDays));
+      const expectedSec = Math.min(goalSec, cfg.startSec + stepIndex * cfg.stepSec);
+
+      let nextSec = goalSec;
+      let daysToNext = 0;
+      let nextDateLabel = "Goal!";
+      if (stepIndex < totalSteps) {
+        nextSec = Math.min(goalSec, expectedSec + cfg.stepSec);
+        const nextStepDay = Math.ceil(((stepIndex + 1) * totalDays) / totalSteps);
+        daysToNext = Math.max(1, nextStepDay - elapsedDays);
+        const nd = new Date(startMs + nextStepDay * 86400000);
+        const monNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+        nextDateLabel = `${monNames[nd.getUTCMonth()]} ${nd.getUTCDate()}`;
+      }
+
+      const best = Number(currentBestSec || cfg.startSec);
+      const deltaSec = best - expectedSec;
+      let paceClass = "on-pace";
+      let paceText = "On Pace";
+      if (deltaSec > 0) {
+        paceClass = "ahead";
+        paceText = `Ahead +${deltaSec}s`;
+      } else if (deltaSec < 0) {
+        paceClass = "behind";
+        paceText = `Behind ${deltaSec}s`;
+      }
+
+      return {
+        expectedSec,
+        goalSec,
+        nextSec,
+        daysToNext,
+        nextDateLabel,
+        cadenceLabel: cfg.cadenceLabel,
+        deltaSec,
+        paceClass,
+        paceText,
+        stepIndex,
+        totalSteps
+      };
+    }
+
     function getPushupSetConfig() {
       if (!Array.isArray(appState.pushupSetConfig) || appState.pushupSetConfig.length < 1) {
         appState.pushupSetConfig = [33, 33, 34];
@@ -2707,16 +2815,19 @@
     function logBaselineHold(key, targetSec) {
       const day = appState.days[currentDayKey];
       const m = day.metrics;
+      const hc = getHoldConfig();
       if (key === "plank") {
         m.plank_sec = targetSec;
         m.plank_done = true;
+        if (targetSec > hc.plankTargetSec) hc.plankTargetSec = targetSec;
         scheduleAutoHide("plank");
-        showToast(`Plank baseline logged: ${fmtSec(targetSec)}`);
+        showToast(`Plank target hit: ${fmtSec(targetSec)}`);
       } else if (key === "horse_stance") {
         m.horse_sec = targetSec;
         m.horse_done = true;
+        if (targetSec > hc.horseTargetSec) hc.horseTargetSec = targetSec;
         scheduleAutoHide("horse");
-        showToast(`Horse Stance baseline logged: ${fmtSec(targetSec)}`);
+        showToast(`Horse Stance target hit: ${fmtSec(targetSec)}`);
       }
       renderAll();
       saveState(true);
@@ -2745,13 +2856,13 @@
           m.plank_done = true;
           scheduleAutoHide("plank");
           if (elapsedSec > hc.plankTargetSec) hc.plankTargetSec = elapsedSec;
-          showToast(`Plank logged: ${fmtSec(elapsedSec)}${elapsedSec >= targetSec ? " (Target Met!)" : ""}`);
+          showToast(`Plank logged: ${fmtSec(elapsedSec)}${elapsedSec >= targetSec ? " (On Pace!)" : ""}`);
         } else if (key === "horse_stance") {
           m.horse_sec = elapsedSec;
           m.horse_done = true;
           scheduleAutoHide("horse");
           if (elapsedSec > hc.horseTargetSec) hc.horseTargetSec = elapsedSec;
-          showToast(`Horse Stance logged: ${fmtSec(elapsedSec)}${elapsedSec >= targetSec ? " (Target Met!)" : ""}`);
+          showToast(`Horse Stance logged: ${fmtSec(elapsedSec)}${elapsedSec >= targetSec ? " (On Pace!)" : ""}`);
         }
         renderAll();
         saveState(true);
@@ -2784,7 +2895,7 @@
           const rem = Math.ceil((holdStartMs - now) / 1000);
           heroEl.className = "stopwatch-hero countdown";
           clockEl.textContent = `Get Set... ${rem}`;
-          subEl.textContent = `Get into position — timer starts at 0`;
+          subEl.textContent = `Today's target: ${fmtSec(targetSec)} — timer starts at 0`;
           pillEl.textContent = "Cancel";
           fillEl.style.width = "0%";
         } else {
@@ -2801,11 +2912,11 @@
 
           if (isPr) {
             const bonus = elapsedInt - targetSec;
-            subEl.textContent = bonus > 0 ? `NEW PR! +${bonus}s above ${fmtSec(targetSec)} baseline` : `BASELINE HIT (${fmtSec(targetSec)}) — Keep holding!`;
-            pillEl.textContent = "TAP TO LOG PR";
+            subEl.textContent = bonus > 0 ? `TARGET MET! +${bonus}s ahead of ${fmtSec(targetSec)} plan` : `TARGET HIT (${fmtSec(targetSec)}) — Keep holding!`;
+            pillEl.textContent = "TAP TO LOG";
           } else {
             const left = targetSec - elapsedInt;
-            subEl.textContent = `${fmtSec(left)} remaining to ${fmtSec(targetSec)} baseline`;
+            subEl.textContent = `${fmtSec(left)} left to hit ${fmtSec(targetSec)} plan`;
             pillEl.textContent = "TAP TO STOP";
           }
         }
@@ -2961,17 +3072,22 @@
         const isDone = Boolean(m[doneField]);
         if ((isPlank && hidePlank) || (!isPlank && hideHorse)) return "";
 
-        const curSec = Number(isPlank ? (m.plank_sec ?? 105) : (m.horse_sec ?? 80));
-        const targetSec = Number(isPlank ? (hc.plankTargetSec ?? 105) : (hc.horseTargetSec ?? 80));
-        const goalSec = Number(isPlank ? (hc.plankGoalSec ?? 300) : (hc.horseGoalSec ?? 240));
-        const pct = Math.min(100, Math.round((curSec / targetSec) * 100));
-        const isPr = curSec >= targetSec;
+        const personalBest = Number(isPlank ? (hc.plankTargetSec ?? 105) : (hc.horseTargetSec ?? 80));
+        const curSec = Number(isPlank ? (m.plank_sec ?? personalBest) : (m.horse_sec ?? personalBest));
+        const compareSec = isDone ? curSec : Math.max(curSec, personalBest);
+        const plan = getHoldPlanStatus(key, currentDayKey, compareSec, hc);
+        const expectedSec = plan.expectedSec;
+        const pct = Math.min(100, Math.round((curSec / expectedSec) * 100));
+        const isOnTarget = curSec >= expectedSec;
+        const nextHint = plan.daysToNext > 0
+          ? `Next ${fmtSec(plan.nextSec)} in ${plan.daysToNext}d (${plan.nextDateLabel})`
+          : `2027 Goal Reached!`;
 
         const holdGearHTML = `
           <div class="gear-config-drawer ${openGearKey === key ? 'open' : ''}" style="margin-top:${isDone ? '8px' : '0'};" onclick="event.stopPropagation()">
-            <div style="font-size:11px;font-weight:700;color:var(--text-muted);">Adjust Baseline Target (mm:ss) & Get-Set Countdown (sec):</div>
+            <div style="font-size:11px;font-weight:700;color:var(--text-muted);">Adjust Personal Best (mm:ss) & Get-Set Countdown (sec):</div>
             <div class="gear-hold-grid">
-              <input id="gearHoldTarget-${key}" class="gear-set-input" type="text" value="${fmtSec(targetSec)}" placeholder="1:45" />
+              <input id="gearHoldTarget-${key}" class="gear-set-input" type="text" value="${fmtSec(personalBest)}" placeholder="1:45" />
               <input id="gearHoldCd-${key}" class="gear-set-input" type="number" value="${hc.countdownSec}" placeholder="3" />
               <button class="btn-sm" style="background:var(--accent);color:#fff;padding:7px 11px;" onclick="saveHoldConfig('${key}')">Save</button>
             </div>
@@ -2983,21 +3099,21 @@
           ? holdGearHTML
           : `
             <div class="stopwatch-section" onclick="event.stopPropagation()">
-              <div id="sw-hero-${key}" class="stopwatch-hero" onclick="toggleStopwatch('${key}', ${targetSec})">
-                <div id="sw-fill-${key}" class="stopwatch-fill ${isPr ? 'pr-fill' : ''}" style="width: ${pct}%;"></div>
+              <div id="sw-hero-${key}" class="stopwatch-hero" onclick="toggleStopwatch('${key}', ${expectedSec})">
+                <div id="sw-fill-${key}" class="stopwatch-fill ${isOnTarget ? 'pr-fill' : ''}" style="width: ${pct}%;"></div>
                 <div class="stopwatch-left">
                   <div id="sw-clock-${key}" class="stopwatch-clock">${fmtSec(curSec)}</div>
-                  <div id="sw-sub-${key}" class="stopwatch-sub">Baseline: ${fmtSec(targetSec)} · ${hc.countdownSec}s Get-Set</div>
+                  <div id="sw-sub-${key}" class="stopwatch-sub">Expected: ${fmtSec(expectedSec)} · ${nextHint}</div>
                 </div>
-                <div id="sw-pill-${key}" class="stopwatch-action-pill">▶ Start Hold</div>
+                <div id="sw-pill-${key}" class="stopwatch-action-pill">▶ Hold ${fmtSec(expectedSec)}</div>
               </div>
               <div class="stopwatch-controls-row">
                 <div class="sw-quick-btns">
                   <button class="sw-chip-btn" onclick="stepMetric('${key}', -5)">-5s</button>
                   <button class="sw-chip-btn" onclick="stepMetric('${key}', 5)">+5s</button>
-                  <button class="sw-chip-btn baseline-btn" onclick="logBaselineHold('${key}', ${targetSec})">✓ Log ${fmtSec(targetSec)}</button>
+                  <button class="sw-chip-btn baseline-btn" onclick="logBaselineHold('${key}', ${expectedSec})">✓ Hit ${fmtSec(expectedSec)}</button>
                 </div>
-                <span class="sw-goal-text">2027 Goal: ${fmtSec(goalSec)}</span>
+                <span class="sw-goal-text">${plan.cadenceLabel} → ${fmtSec(plan.goalSec)}</span>
               </div>
               ${holdGearHTML}
             </div>
@@ -3011,10 +3127,11 @@
                 <div class="row-line">
                   <div class="row-line-left">
                     <span class="workout-title">${title}</span>
-                    <span class="workout-sub-pill">${fmtSec(curSec)} / ${fmtSec(targetSec)}</span>
+                    <span class="workout-sub-pill">${fmtSec(curSec)} / ${fmtSec(expectedSec)}</span>
+                    <span class="pace-pill ${plan.paceClass}">${plan.paceText}</span>
                     ${hidingBadgeFor(wKey)}
                   </div>
-                  <button class="gear-btn ${openGearKey === key ? 'active' : ''}" title="Configure Target & Countdown" onclick="event.stopPropagation(); toggleGear('${key}')">
+                  <button class="gear-btn ${openGearKey === key ? 'active' : ''}" title="Configure Best & Countdown" onclick="event.stopPropagation(); toggleGear('${key}')">
                     ${GEAR_SVG}
                   </button>
                 </div>
@@ -3209,13 +3326,36 @@
 
       const goalGrid = document.getElementById("goalGrid");
       if (goalGrid && appState.goals) {
-        goalGrid.innerHTML = appState.goals.map(g => `
-          <div class="goal-box">
-            <div class="goal-box-name">${g.name}</div>
-            <div class="goal-box-nums">${g.baselineDisplay} -> ${g.targetDisplay}</div>
-            <div class="goal-box-pace">${g.pace}</div>
-          </div>
-        `).join("");
+        const hc = getHoldConfig();
+        const mToday = (day && day.metrics) || {};
+        goalGrid.innerHTML = appState.goals.map(g => {
+          const isPlankGoal = g.key === "plank_sec" || /plank/i.test(g.name || "");
+          const isHorseGoal = g.key === "horse_sec" || /horse/i.test(g.name || "");
+          if (isPlankGoal || isHorseGoal) {
+            const hKey = isPlankGoal ? "plank" : "horse_stance";
+            const best = isPlankGoal
+              ? Math.max(Number(hc.plankTargetSec || 105), Number(mToday.plank_sec || 0))
+              : Math.max(Number(hc.horseTargetSec || 80), Number(mToday.horse_sec || 0));
+            const p = getHoldPlanStatus(hKey, currentDayKey, best, hc);
+            return `
+              <div class="goal-box">
+                <div class="goal-box-name" style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
+                  <span>${g.name}</span>
+                  <span class="pace-pill ${p.paceClass}">${p.paceText}</span>
+                </div>
+                <div class="goal-box-nums">Today: ${fmtSec(p.expectedSec)} -> ${fmtSec(p.goalSec)}</div>
+                <div class="goal-box-pace">${p.cadenceLabel} · Best: ${fmtSec(best)}${p.daysToNext > 0 ? ` · Next ${fmtSec(p.nextSec)} (${p.nextDateLabel})` : ""}</div>
+              </div>
+            `;
+          }
+          return `
+            <div class="goal-box">
+              <div class="goal-box-name">${g.name}</div>
+              <div class="goal-box-nums">${g.baselineDisplay} -> ${g.targetDisplay}</div>
+              <div class="goal-box-pace">${g.pace}</div>
+            </div>
+          `;
+        }).join("");
       }
 
       renderBacklog();
