@@ -2945,20 +2945,32 @@
       }
     }
 
+    function normalizeTierForFilter(tierStr) {
+      const h = String(tierStr || "").trim();
+      if (/^this\s+week\b/i.test(h)) return "This week";
+      if (/^this\s+month\b/i.test(h)) return "This month";
+      if (/^next\s+month\b/i.test(h)) return "Next month";
+      if (/^youtube\b/i.test(h)) return "YouTube";
+      if (/^bigger\b/i.test(h)) return "Bigger projects";
+      if (/^computer\b/i.test(h)) return "Computer Tasks";
+      if (/^general\b/i.test(h)) return "General To Do";
+      return h;
+    }
+
     function renderBacklog() {
       const allItems = appState.backlog || [];
       const activeItems = allItems.filter(x => x.status !== "Completed");
       const completedItems = allItems.filter(x => x.status === "Completed");
       document.getElementById("backlogCount").textContent = activeItems.length;
 
-      const tiers = ["This week", "This month", "YouTube", "Bigger projects", "Computer Tasks", "General To Do"];
+      const tiers = ["This week", "This month", "Next month", "YouTube", "Bigger projects", "Computer Tasks", "General To Do"];
       const tf = document.getElementById("tierFilter");
       tf.innerHTML = tiers.map(t => `
         <span class="tier-chip ${t === activeTier ? 'active' : ''}" onclick="activeTier='${t}';renderBacklog()">${t}</span>
       `).join("");
 
       const pool = showCompletedBacklog ? completedItems : activeItems;
-      const filtered = pool.filter(x => x.tier === activeTier);
+      const filtered = pool.filter(x => normalizeTierForFilter(x.tier) === activeTier);
       const bl = document.getElementById("backlogList");
 
       if (filtered.length === 0) {

@@ -3,21 +3,22 @@
  *
  * Bound to: Habit & Metric Progression Tracker (15dIn64ky-LmlAoKlrnYZJEGB4q1WWz2AsmLpKM8d7og)
  *
- * What this engine does automatically (daily self-sustaining schedule generation):
- * 1. Reads all 9 side-by-side columns from your 'Tasks_Board' tab (checkboxes + ★ starred priorities).
- * 2. Fetches live daily weather for South Patrick Shores, FL (Open-Meteo API, no key required).
- * 3. Applies your exact scheduling rules & 6-tier priority formula:
- *    - Mon-Thu Workdays: 4:20 AM wake-up -> 6:00 AM-2:30 PM Work -> 3:15-5:00 PM Dynamic Project Window (hard stop 5:00 PM)
- *    - Fri-Sun Off-Days: 7:00 AM wake-up -> Sat 8:30 AM-12:30 PM 4-Hr Deep Work ('Bigger projects') -> no breakfast/lunch ever
- *    - Weather Routing: Rain >= 40% routes Outdoor tasks to dry days & fills rainy blocks with Indoor/YouTube/Computer tasks
- *    - Evening Anchor Sequence: Dinner (5:15) -> Feed Dogs (5:45) -> Walk Dogs (6:00) -> Peloton Ride/Stretch (6:35) -> Sleep (8:30)
- *    - Adaptive Fitness Progression: Auto-bumps Plank & Horse Stance baselines whenever a new PR is logged
- * 4. Two-way sync: Checking off a task in On Track checks its real checkbox on 'Tasks_Board'!
+ * What this engine does automatically (daily self-sustaining schedule + Tasks_Board automation):
+ * 1. Tasks_Board Auto-Cleanup: Checking any checkbox on 'Tasks_Board' (or completing a task in On Track)
+ *    immediately removes that task and shifts the remaining items in that column cleanly upward.
+ * 2. Tasks_Board Monthly Rollover: At the start of each new month (e.g. Nov -> Dec -> Jan), automatically
+ *    combines any incomplete tasks from the ended month into the upcoming month, clears the next-month
+ *    column, and updates the Row 1 month headers ('This month - Dec', 'Next month - Jan', etc.).
+ * 3. Daily Auto-Planner: Reads all 9 side-by-side columns from 'Tasks_Board', fetches live daily weather
+ *    for South Patrick Shores, FL (Open-Meteo API), and builds today's schedule using your exact rules.
+ * 4. Two-way sync: Checking off a task in On Track removes it from 'Tasks_Board', and checking off a task
+ *    in 'Tasks_Board' marks it Completed in On Track!
  */
 
 const SHEET_ID = "15dIn64ky-LmlAoKlrnYZJEGB4q1WWz2AsmLpKM8d7og";
 const SPS_LAT = 28.2036;
 const SPS_LON = -80.5945;
+const MONTH_ABBRS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 const OUTDOOR_REGEX = /(sprinkler|trailer|walkway|wash|paint|lean-to|leanto|yard|palm|weed|grass|shed|outdoor|window|garage floor|roof|solar|edger|trunk|driveway|plumb|dirt|rock wall)/i;
 
@@ -42,6 +43,31 @@ function getDayShortLabel(dateObj) {
 
 function getDayFullLabel(dateObj) {
   return Utilities.formatDate(dateObj, "America/New_York", "EEEE M/d");
+}
+
+function normalizeTaskTitle_(raw) {
+  return String(raw || "")
+    .replace(/★/g, "")
+    .replace(/\[\*\]/g, "")
+    .replace(/^\s*-\s*/, "")
+    .trim()
+    .toLowerCase();
+}
+
+function normalizeTierName_(headerText) {
+  const h = String(headerText || "").trim();
+  if (/^this\s+week\b/i.test(h)) return "This week";
+  if (/^this\s+month\b/i.test(h)) return "This month";
+  if (/^next\s+month\b/i.test(h)) return "Next month";
+  if (/^youtube\b/i.test(h)) return "YouTube";
+  if (/^bigger\b/i.test(h)) return "Bigger projects";
+  if (/^computer\b/i.test(h)) return "Computer Tasks";
+  if (/^general\b/i.test(h)) return "General To Do";
+  return h;
+}
+
+function isCheckedValue_(val) {
+  return val === true || String(val).trim().toUpperCase() === "TRUE";
 }
 
 function readLiveState() {
@@ -73,10 +99,363 @@ function writeLiveState(stateObj) {
 }
 
 /**
+ * Writes a compact list of task titles into a single 2-column category block on 'Tasks_Board'
+ * ([checkCol, checkCol + 1]) starting at Row 2, keeping checkboxes on occupied rows and
+ * clearing any trailing vacated rows without disturbing other columns.
+ */
+function writeBoardColumnItems_(sheet, checkCol, rawTitles) {
+  const lastRow = Math.max(sheet.getLastRow(), rawTitles.length + 1, 2);
+  const titleCol = checkCol + 1;
+
+  if (rawTitles.length > 0) {
+    const outRows = rawTitles.map(function(t) { return [false, t]; });
+    const targetRange = sheet.getRange(2, checkCol, rawTitles.length, 2);
+    targetRange.setValues(outRows);
+    sheet.getRange(2, checkCol, rawTitles.length, 1).insertCheckboxes();
+  }
+
+  const clearStartRow = rawTitles.length + 2;
+  if (clearStartRow <= lastRow) {
+    const clearCount = lastRow - clearStartRow + 1;
+    sheet.getRange(clearStartRow, checkCol, clearCount, 2).clearContent();
+  }
+}
+
+/**
+ * Removes checked (TRUE) items and any items matching extraRemoveSet from one 2-column category
+ * on 'Tasks_Board', compacting remaining items upward cleanly.
+ */
+function compactTasksBoardColumn_(sheet, checkCol, extraRemoveSet) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  const numRows = lastRow - 1;
+  const colValues = sheet.getRange(2, checkCol, numRows, 2).getValues();
+  const kept = [];
+  const removed = [];
+  let sawBlankBeforeItem = false;
+  let sawBlank = false;
+
+  for (let i = 0; i < colValues.length; i++) {
+    const checked = isCheckedValue_(colValues[i][0]);
+    const rawTitle = String(colValues[i][1] || "");
+    const trimmed = rawTitle.trim();
+
+    if (!trimmed) {
+      sawBlank = true;
+      continue;
+    }
+
+    // Never auto-delete section headers like "Shorts:" or "Longs:"
+    const isSectionHeader = trimmed.endsWith(":");
+    const norm = normalizeTaskTitle_(rawTitle);
+    const shouldRemove = !isSectionHeader && (checked || (extraRemoveSet && extraRemoveSet[norm]));
+
+    if (shouldRemove) {
+      removed.push(trimmed);
+      continue;
+    }
+
+    if (sawBlank) sawBlankBeforeItem = true;
+    kept.push(rawTitle);
+  }
+
+  if (removed.length > 0 || sawBlankBeforeItem) {
+    writeBoardColumnItems_(sheet, checkCol, kept);
+  }
+  return removed;
+}
+
+/**
+ * Scans all category columns on 'Tasks_Board', removes any checked (TRUE) tasks,
+ * and compacts each column upward cleanly.
+ */
+function cleanupCompletedOnTasksBoard() {
+  const ss = getSpreadsheet();
+  const sheet = ss.getSheetByName("Tasks_Board");
+  if (!sheet) return { removedCount: 0, removedTitles: [] };
+
+  const lastCol = sheet.getLastColumn();
+  if (lastCol < 2) return { removedCount: 0, removedTitles: [] };
+
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const allRemoved = [];
+
+  for (let c = 0; c < headers.length; c += 2) {
+    const headerTitle = String(headers[c + 1] || "").trim();
+    if (!headerTitle) continue;
+    const removed = compactTasksBoardColumn_(sheet, c + 1, null);
+    for (let i = 0; i < removed.length; i++) {
+      allRemoved.push(removed[i]);
+    }
+  }
+
+  return { removedCount: allRemoved.length, removedTitles: allRemoved };
+}
+
+/**
+ * Automatically updates 'This month - <Mon>' and 'Next month - <Mon>' headers when the calendar
+ * month rolls over, combining all incomplete tasks from the ended month with the upcoming month's
+ * tasks and clearing the 'Next month' column for the following month.
+ * Idempotent: safe to call repeatedly on the same month.
+ */
+function rolloverTasksBoardMonthIfNeeded(nowDate) {
+  const ss = getSpreadsheet();
+  const sheet = ss.getSheetByName("Tasks_Board");
+  if (!sheet) return { rolledOver: false, reason: "Tasks_Board not found" };
+
+  const lastCol = sheet.getLastColumn();
+  if (lastCol < 2) return { rolledOver: false, reason: "Empty header row" };
+
+  const now = nowDate || new Date();
+  const monthNum = Number(Utilities.formatDate(now, "America/New_York", "M")); // 1..12
+  const thisMonthAbbr = MONTH_ABBRS[monthNum - 1];
+  const nextMonthAbbr = MONTH_ABBRS[monthNum % 12];
+  const expectedThisHeader = "This month - " + thisMonthAbbr;
+  const expectedNextHeader = "Next month - " + nextMonthAbbr;
+
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  let thisMonthCheckCol = -1;
+  let nextMonthCheckCol = -1;
+  let thisHeaderRaw = "";
+  let nextHeaderRaw = "";
+
+  for (let c = 0; c < headers.length; c += 2) {
+    const h = String(headers[c + 1] || "").trim();
+    if (/^this\s+month\b/i.test(h)) {
+      thisMonthCheckCol = c + 1;
+      thisHeaderRaw = h;
+    } else if (/^next\s+month\b/i.test(h)) {
+      nextMonthCheckCol = c + 1;
+      nextHeaderRaw = h;
+    }
+  }
+
+  if (thisMonthCheckCol === -1) {
+    return { rolledOver: false, reason: "No 'This month' column found" };
+  }
+
+  const monthMatch = thisHeaderRaw.match(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b/i);
+  const existingMonthAbbr = monthMatch ? monthMatch[1].slice(0, 3) : "";
+
+  // Month has changed (e.g. header says "Nov" and today is "Dec") -> merge incomplete + upcoming month!
+  if (existingMonthAbbr && existingMonthAbbr.toLowerCase() !== thisMonthAbbr.toLowerCase()) {
+    const lastRow = sheet.getLastRow();
+    const combined = [];
+    const seen = {};
+
+    function collectUnchecked(checkCol) {
+      if (checkCol === -1 || lastRow < 2) return;
+      const vals = sheet.getRange(2, checkCol, lastRow - 1, 2).getValues();
+      for (let i = 0; i < vals.length; i++) {
+        const checked = isCheckedValue_(vals[i][0]);
+        const rawTitle = String(vals[i][1] || "");
+        const trimmed = rawTitle.trim();
+        if (!trimmed || checked) continue;
+        const key = normalizeTaskTitle_(rawTitle);
+        if (!seen[key]) {
+          seen[key] = true;
+          combined.push(rawTitle);
+        }
+      }
+    }
+
+    // Incomplete tasks from the ended month first, followed by the upcoming month's tasks
+    collectUnchecked(thisMonthCheckCol);
+    collectUnchecked(nextMonthCheckCol);
+
+    writeBoardColumnItems_(sheet, thisMonthCheckCol, combined);
+    if (nextMonthCheckCol !== -1) {
+      writeBoardColumnItems_(sheet, nextMonthCheckCol, []);
+      sheet.getRange(1, nextMonthCheckCol + 1).setValue(expectedNextHeader);
+    }
+    sheet.getRange(1, thisMonthCheckCol + 1).setValue(expectedThisHeader);
+
+    return {
+      rolledOver: true,
+      fromMonth: existingMonthAbbr,
+      toMonth: thisMonthAbbr,
+      nextMonth: nextMonthAbbr,
+      combinedCount: combined.length
+    };
+  }
+
+  // Same month (or first time adding month labels): ensure headers display the current & next month names
+  let headerUpdated = false;
+  if (thisHeaderRaw !== expectedThisHeader) {
+    sheet.getRange(1, thisMonthCheckCol + 1).setValue(expectedThisHeader);
+    headerUpdated = true;
+  }
+  if (nextMonthCheckCol !== -1 && nextHeaderRaw !== expectedNextHeader) {
+    sheet.getRange(1, nextMonthCheckCol + 1).setValue(expectedNextHeader);
+    headerUpdated = true;
+  }
+
+  return { rolledOver: false, headerUpdated: headerUpdated };
+}
+
+/**
+ * Simple trigger: runs whenever the spreadsheet is opened.
+ * Automatically checks month rollover, cleans up any checked tasks, and adds the 'On Track' menu.
+ */
+function onOpen() {
+  try {
+    rolloverTasksBoardMonthIfNeeded();
+    cleanupCompletedOnTasksBoard();
+  } catch (e) {
+    // Keep menu creation resilient even if sheet is busy
+  }
+
+  try {
+    SpreadsheetApp.getUi()
+      .createMenu("On Track")
+      .addItem("Plan Today Now", "runDailyMaintenanceMenu")
+      .addItem("Remove Checked Tasks", "runCleanupMenu")
+      .addItem("Check / Run Month Rollover", "runMonthRolloverMenu")
+      .addSeparator()
+      .addItem("Install Auto Daily Trigger (4 AM)", "setupOnTrackAutomation")
+      .addToUi();
+  } catch (e) {
+    // Ignore when called outside UI context
+  }
+}
+
+/**
+ * Simple trigger: runs immediately when any cell is edited in Google Sheets.
+ * - Checking any task checkbox on 'Tasks_Board' removes the task and shifts that column up cleanly.
+ * - Typing a new task into a title column automatically adds an unchecked checkbox to its left.
+ */
+function onEdit(e) {
+  if (!e || !e.range) return;
+  const sheet = e.range.getSheet();
+  if (!sheet || sheet.getName() !== "Tasks_Board") return;
+
+  const row = e.range.getRow();
+  const col = e.range.getColumn();
+  if (row < 2) return;
+
+  // Case 1: Checkbox column (odd columns: A, C, E, G, I, K, M, O, Q)
+  if (col % 2 === 1) {
+    const val = e.range.getValue();
+    if (!isCheckedValue_(val)) return;
+
+    const titleCell = sheet.getRange(row, col + 1);
+    const titleText = String(titleCell.getValue() || "").trim();
+
+    // Ignore accidental clicks on empty rows or section headers ("Shorts:", "Longs:")
+    if (!titleText) {
+      e.range.clearContent();
+      return;
+    }
+    if (titleText.endsWith(":")) {
+      e.range.setValue(false);
+      return;
+    }
+
+    const removed = compactTasksBoardColumn_(sheet, col, null);
+
+    // Mirror completion into App_State backlog so On Track reflects it right away
+    if (removed.length > 0) {
+      try {
+        const state = readLiveState();
+        if (state && Array.isArray(state.backlog)) {
+          const removedSet = {};
+          removed.forEach(function(t) { removedSet[normalizeTaskTitle_(t)] = true; });
+          const todayKey = getLocalDateKey(new Date());
+          let changed = false;
+          state.backlog.forEach(function(item) {
+            if (item && item.status !== "Completed" && removedSet[normalizeTaskTitle_(item.title)]) {
+              item.status = "Completed";
+              item.completedDate = todayKey;
+              changed = true;
+            }
+          });
+          if (changed) writeLiveState(state);
+        }
+      } catch (err) {}
+    }
+    return;
+  }
+
+  // Case 2: Task title column (even columns: B, D, F, H, J, L, N, P, R)
+  if (col % 2 === 0 && e.range.getNumRows() === 1 && e.range.getNumColumns() === 1) {
+    const newText = String(e.range.getValue() || "").trim();
+    const checkCell = sheet.getRange(row, col - 1);
+    if (newText) {
+      checkCell.insertCheckboxes();
+      if (checkCell.getValue() === "" || checkCell.getValue() === null) {
+        checkCell.setValue(false);
+      }
+    } else {
+      checkCell.clearContent();
+    }
+  }
+}
+
+/**
+ * Daily automated maintenance entry point (runs at ~4:00 AM ET via time-driven trigger)
+ */
+function dailyOnTrackTrigger() {
+  rolloverTasksBoardMonthIfNeeded();
+  cleanupCompletedOnTasksBoard();
+  replanToday();
+}
+
+/**
+ * Installs a daily 4:00 AM ET time-driven trigger so month rollovers & daily schedules run automatically.
+ */
+function setupOnTrackAutomation() {
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function(t) {
+    const fn = t.getHandlerFunction();
+    if (fn === "dailyOnTrackTrigger" || fn === "replanRollingWeek" || fn === "replanToday") {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+
+  ScriptApp.newTrigger("dailyOnTrackTrigger")
+    .timeBased()
+    .everyDays(1)
+    .atHour(4)
+    .inTimezone("America/New_York")
+    .create();
+
+  // Also run once right away so today's rollover & schedule are immediately up to date
+  dailyOnTrackTrigger();
+
+  try {
+    SpreadsheetApp.getUi().alert("On Track automation installed! Daily rollover & schedule planning will run automatically around 4:00 AM ET.");
+  } catch (e) {}
+}
+
+function runDailyMaintenanceMenu() {
+  dailyOnTrackTrigger();
+  try { SpreadsheetApp.getUi().alert("Tasks_Board updated & today's schedule planned!"); } catch (e) {}
+}
+
+function runCleanupMenu() {
+  const res = cleanupCompletedOnTasksBoard();
+  try { SpreadsheetApp.getUi().alert("Removed " + res.removedCount + " completed task(s) from Tasks_Board."); } catch (e) {}
+}
+
+function runMonthRolloverMenu() {
+  const res = rolloverTasksBoardMonthIfNeeded();
+  try {
+    if (res.rolledOver) {
+      SpreadsheetApp.getUi().alert("Rolled over " + res.fromMonth + " -> " + res.toMonth + " (" + res.combinedCount + " tasks combined into 'This month - " + res.toMonth + "').");
+    } else {
+      SpreadsheetApp.getUi().alert("Month headers are already up to date.");
+    }
+  } catch (e) {}
+}
+
+/**
  * Reads all 9 side-by-side category columns from 'Tasks_Board'
- * Returns structured list of tasks with exact row/col coordinates for two-way checkbox sync.
+ * Automatically runs monthly rollover & cleanup first so active tasks are always current.
  */
 function readTasksBoard() {
+  rolloverTasksBoardMonthIfNeeded();
+
   const ss = getSpreadsheet();
   const sheet = ss.getSheetByName("Tasks_Board");
   if (!sheet) return [];
@@ -88,8 +467,9 @@ function readTasksBoard() {
   const tasks = [];
 
   for (let col = 0; col < headers.length; col += 2) {
-    const tierName = String(headers[col + 1] || "").trim();
-    if (!tierName) continue;
+    const rawHeader = String(headers[col + 1] || "").trim();
+    if (!rawHeader) continue;
+    const tierName = normalizeTierName_(rawHeader);
 
     for (let r = 1; r < values.length; r++) {
       const checkedVal = values[r][col];
@@ -98,7 +478,9 @@ function readTasksBoard() {
       // Skip section headers like "Shorts:" or "Longs:" or indented sub-bullets
       if (titleRaw.endsWith(":") || titleRaw.startsWith("- ")) continue;
 
-      const isCompleted = checkedVal === true || String(checkedVal).toUpperCase() === "TRUE";
+      const isCompleted = isCheckedValue_(checkedVal);
+      if (isCompleted) continue;
+
       const isStarred = titleRaw.indexOf("★") !== -1 || titleRaw.indexOf("[*]") !== -1;
       const cleanTitle = titleRaw.replace(/★/g, "").replace(/\[\*\]/g, "").trim();
       const env = OUTDOOR_REGEX.test(cleanTitle) ? "Outdoor" : "Indoor";
@@ -107,11 +489,12 @@ function readTasksBoard() {
         id: "TB-" + (r + 1) + "-" + (col + 2),
         boardRow: r + 1,
         boardCheckCol: col + 1,
+        boardHeader: rawHeader,
         tier: tierName,
         title: cleanTitle,
         starred: isStarred,
         env: env,
-        status: isCompleted ? "Completed" : "Active",
+        status: "Active",
         pushCount: 0
       });
     }
@@ -120,7 +503,8 @@ function readTasksBoard() {
 }
 
 /**
- * Syncs completed items back to the real checkboxes on 'Tasks_Board'
+ * Removes completed items from 'Tasks_Board' and compacts each affected column cleanly upward.
+ * Matches by category column + normalized title so shifted row numbers never cause mismatches.
  */
 function syncCompletedToTasksBoard(stateObj) {
   if (!stateObj || !Array.isArray(stateObj.backlog)) return;
@@ -128,15 +512,24 @@ function syncCompletedToTasksBoard(stateObj) {
   const sheet = ss.getSheetByName("Tasks_Board");
   if (!sheet) return;
 
+  const lastCol = sheet.getLastColumn();
+  if (lastCol < 2) return;
+
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const completedSet = {};
+
   stateObj.backlog.forEach(function(item) {
-    if (item.boardRow && item.boardCheckCol) {
-      const wantChecked = item.status === "Completed";
-      const cell = sheet.getRange(item.boardRow, item.boardCheckCol);
-      if (cell.getValue() !== wantChecked) {
-        cell.setValue(wantChecked);
-      }
-    }
+    if (!item || item.status !== "Completed" || !item.title) return;
+    completedSet[normalizeTaskTitle_(item.title)] = true;
   });
+
+  if (Object.keys(completedSet).length === 0) return;
+
+  for (let c = 0; c < headers.length; c += 2) {
+    const headerTitle = String(headers[c + 1] || "").trim();
+    if (!headerTitle) continue;
+    compactTasksBoardColumn_(sheet, c + 1, completedSet);
+  }
 }
 
 /**
