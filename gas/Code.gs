@@ -22,7 +22,12 @@ const MONTH_ABBRS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Se
 
 const OUTDOOR_REGEX = /(sprinkler|trailer|walkway|wash|paint|lean-to|leanto|yard|palm|weed|grass|shed|outdoor|window|garage floor|roof|solar|edger|trunk|driveway|plumb|dirt|rock wall)/i;
 
-function getSpreadsheet() {
+function getSpreadsheet(ssOverride) {
+  if (ssOverride) return ssOverride;
+  try {
+    const active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) return active;
+  } catch (e) {}
   return SpreadsheetApp.openById(SHEET_ID);
 }
 
@@ -70,8 +75,8 @@ function isCheckedValue_(val) {
   return val === true || String(val).trim().toUpperCase() === "TRUE";
 }
 
-function readLiveState() {
-  const ss = getSpreadsheet();
+function readLiveState(ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
   let sheet = ss.getSheetByName("App_State");
   if (!sheet) {
     sheet = ss.insertSheet("App_State");
@@ -86,8 +91,8 @@ function readLiveState() {
   }
 }
 
-function writeLiveState(stateObj) {
-  const ss = getSpreadsheet();
+function writeLiveState(stateObj, ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
   let sheet = ss.getSheetByName("App_State");
   if (!sheet) {
     sheet = ss.insertSheet("App_State");
@@ -96,6 +101,27 @@ function writeLiveState(stateObj) {
   const nowIso = new Date().toISOString();
   sheet.getRange("A2:C2").setValues([["LIVE_STATE", JSON.stringify(stateObj), nowIso]]);
   return { ok: true, updatedAt: nowIso };
+}
+
+function markRemovedInLiveState_(removedTitles, ssOverride) {
+  if (!removedTitles || removedTitles.length === 0) return;
+  try {
+    const state = readLiveState(ssOverride);
+    if (state && Array.isArray(state.backlog)) {
+      const removedSet = {};
+      removedTitles.forEach(function(t) { removedSet[normalizeTaskTitle_(t)] = true; });
+      const todayKey = getLocalDateKey(new Date());
+      let changed = false;
+      state.backlog.forEach(function(item) {
+        if (item && item.status !== "Completed" && removedSet[normalizeTaskTitle_(item.title)]) {
+          item.status = "Completed";
+          item.completedDate = todayKey;
+          changed = true;
+        }
+      });
+      if (changed) writeLiveState(state, ssOverride);
+    }
+  } catch (err) {}
 }
 
 /**
@@ -170,8 +196,8 @@ function compactTasksBoardColumn_(sheet, checkCol, extraRemoveSet) {
  * Scans all category columns on 'Tasks_Board', removes any checked (TRUE) tasks,
  * and compacts each column upward cleanly.
  */
-function cleanupCompletedOnTasksBoard() {
-  const ss = getSpreadsheet();
+function cleanupCompletedOnTasksBoard(ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
   const sheet = ss.getSheetByName("Tasks_Board");
   if (!sheet) return { removedCount: 0, removedTitles: [] };
 
@@ -190,6 +216,10 @@ function cleanupCompletedOnTasksBoard() {
     }
   }
 
+  if (allRemoved.length > 0) {
+    markRemovedInLiveState_(allRemoved, ss);
+  }
+
   return { removedCount: allRemoved.length, removedTitles: allRemoved };
 }
 
@@ -199,8 +229,8 @@ function cleanupCompletedOnTasksBoard() {
  * tasks and clearing the 'Next month' column for the following month.
  * Idempotent: safe to call repeatedly on the same month.
  */
-function rolloverTasksBoardMonthIfNeeded(nowDate) {
-  const ss = getSpreadsheet();
+function rolloverTasksBoardMonthIfNeeded(nowDate, ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
   const sheet = ss.getSheetByName("Tasks_Board");
   if (!sheet) return { rolledOver: false, reason: "Tasks_Board not found" };
 
@@ -242,6 +272,7 @@ function rolloverTasksBoardMonthIfNeeded(nowDate) {
   if (existingMonthAbbr && existingMonthAbbr.toLowerCase() !== thisMonthAbbr.toLowerCase()) {
     const lastRow = sheet.getLastRow();
     const combined = [];
+    const droppedChecked = [];
     const seen = {};
 
     function collectUnchecked(checkCol) {
@@ -251,7 +282,11 @@ function rolloverTasksBoardMonthIfNeeded(nowDate) {
         const checked = isCheckedValue_(vals[i][0]);
         const rawTitle = String(vals[i][1] || "");
         const trimmed = rawTitle.trim();
-        if (!trimmed || checked) continue;
+        if (!trimmed) continue;
+        if (checked) {
+          droppedChecked.push(trimmed);
+          continue;
+        }
         const key = normalizeTaskTitle_(rawTitle);
         if (!seen[key]) {
           seen[key] = true;
@@ -270,6 +305,10 @@ function rolloverTasksBoardMonthIfNeeded(nowDate) {
       sheet.getRange(1, nextMonthCheckCol + 1).setValue(expectedNextHeader);
     }
     sheet.getRange(1, thisMonthCheckCol + 1).setValue(expectedThisHeader);
+
+    if (droppedChecked.length > 0) {
+      markRemovedInLiveState_(droppedChecked, ss);
+    }
 
     return {
       rolledOver: true,
@@ -298,12 +337,13 @@ function rolloverTasksBoardMonthIfNeeded(nowDate) {
  * Simple trigger: runs whenever the spreadsheet is opened.
  * Automatically checks month rollover, cleans up any checked tasks, and adds the 'On Track' menu.
  */
-function onOpen() {
+function onOpen(e) {
+  const ss = getSpreadsheet(e && e.source);
   try {
-    rolloverTasksBoardMonthIfNeeded();
-    cleanupCompletedOnTasksBoard();
-  } catch (e) {
-    // Keep menu creation resilient even if sheet is busy
+    rolloverTasksBoardMonthIfNeeded(null, ss);
+    cleanupCompletedOnTasksBoard(ss);
+  } catch (err) {
+    Logger.log("onOpen maintenance error: " + err);
   }
 
   try {
@@ -315,7 +355,7 @@ function onOpen() {
       .addSeparator()
       .addItem("Install Auto Daily Trigger (4 AM)", "setupOnTrackAutomation")
       .addToUi();
-  } catch (e) {
+  } catch (err) {
     // Ignore when called outside UI context
   }
 }
@@ -333,6 +373,8 @@ function onEdit(e) {
   const row = e.range.getRow();
   const col = e.range.getColumn();
   if (row < 2) return;
+
+  const ss = getSpreadsheet(e.source);
 
   // Case 1: Checkbox column (odd columns: A, C, E, G, I, K, M, O, Q)
   if (col % 2 === 1) {
@@ -356,23 +398,7 @@ function onEdit(e) {
 
     // Mirror completion into App_State backlog so On Track reflects it right away
     if (removed.length > 0) {
-      try {
-        const state = readLiveState();
-        if (state && Array.isArray(state.backlog)) {
-          const removedSet = {};
-          removed.forEach(function(t) { removedSet[normalizeTaskTitle_(t)] = true; });
-          const todayKey = getLocalDateKey(new Date());
-          let changed = false;
-          state.backlog.forEach(function(item) {
-            if (item && item.status !== "Completed" && removedSet[normalizeTaskTitle_(item.title)]) {
-              item.status = "Completed";
-              item.completedDate = todayKey;
-              changed = true;
-            }
-          });
-          if (changed) writeLiveState(state);
-        }
-      } catch (err) {}
+      markRemovedInLiveState_(removed, ss);
     }
     return;
   }
