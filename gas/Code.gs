@@ -22,7 +22,12 @@ const MONTH_ABBRS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Se
 
 const OUTDOOR_REGEX = /(sprinkler|trailer|walkway|wash|paint|lean-to|leanto|yard|palm|weed|grass|shed|outdoor|window|garage floor|roof|solar|edger|trunk|driveway|plumb|dirt|rock wall)/i;
 
-function getSpreadsheet() {
+function getSpreadsheet(ssOverride) {
+  if (ssOverride) return ssOverride;
+  try {
+    const active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) return active;
+  } catch (e) {}
   return SpreadsheetApp.openById(SHEET_ID);
 }
 
@@ -70,8 +75,8 @@ function isCheckedValue_(val) {
   return val === true || String(val).trim().toUpperCase() === "TRUE";
 }
 
-function readLiveState() {
-  const ss = getSpreadsheet();
+function readLiveState(ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
   let sheet = ss.getSheetByName("App_State");
   if (!sheet) {
     sheet = ss.insertSheet("App_State");
@@ -86,8 +91,8 @@ function readLiveState() {
   }
 }
 
-function writeLiveState(stateObj) {
-  const ss = getSpreadsheet();
+function writeLiveState(stateObj, ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
   let sheet = ss.getSheetByName("App_State");
   if (!sheet) {
     sheet = ss.insertSheet("App_State");
@@ -96,6 +101,27 @@ function writeLiveState(stateObj) {
   const nowIso = new Date().toISOString();
   sheet.getRange("A2:C2").setValues([["LIVE_STATE", JSON.stringify(stateObj), nowIso]]);
   return { ok: true, updatedAt: nowIso };
+}
+
+function markRemovedInLiveState_(removedTitles, ssOverride) {
+  if (!removedTitles || removedTitles.length === 0) return;
+  try {
+    const state = readLiveState(ssOverride);
+    if (state && Array.isArray(state.backlog)) {
+      const removedSet = {};
+      removedTitles.forEach(function(t) { removedSet[normalizeTaskTitle_(t)] = true; });
+      const todayKey = getLocalDateKey(new Date());
+      let changed = false;
+      state.backlog.forEach(function(item) {
+        if (item && item.status !== "Completed" && removedSet[normalizeTaskTitle_(item.title)]) {
+          item.status = "Completed";
+          item.completedDate = todayKey;
+          changed = true;
+        }
+      });
+      if (changed) writeLiveState(state, ssOverride);
+    }
+  } catch (err) {}
 }
 
 /**
@@ -170,8 +196,8 @@ function compactTasksBoardColumn_(sheet, checkCol, extraRemoveSet) {
  * Scans all category columns on 'Tasks_Board', removes any checked (TRUE) tasks,
  * and compacts each column upward cleanly.
  */
-function cleanupCompletedOnTasksBoard() {
-  const ss = getSpreadsheet();
+function cleanupCompletedOnTasksBoard(ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
   const sheet = ss.getSheetByName("Tasks_Board");
   if (!sheet) return { removedCount: 0, removedTitles: [] };
 
@@ -190,6 +216,10 @@ function cleanupCompletedOnTasksBoard() {
     }
   }
 
+  if (allRemoved.length > 0) {
+    markRemovedInLiveState_(allRemoved, ss);
+  }
+
   return { removedCount: allRemoved.length, removedTitles: allRemoved };
 }
 
@@ -199,8 +229,8 @@ function cleanupCompletedOnTasksBoard() {
  * tasks and clearing the 'Next month' column for the following month.
  * Idempotent: safe to call repeatedly on the same month.
  */
-function rolloverTasksBoardMonthIfNeeded(nowDate) {
-  const ss = getSpreadsheet();
+function rolloverTasksBoardMonthIfNeeded(nowDate, ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
   const sheet = ss.getSheetByName("Tasks_Board");
   if (!sheet) return { rolledOver: false, reason: "Tasks_Board not found" };
 
@@ -242,6 +272,7 @@ function rolloverTasksBoardMonthIfNeeded(nowDate) {
   if (existingMonthAbbr && existingMonthAbbr.toLowerCase() !== thisMonthAbbr.toLowerCase()) {
     const lastRow = sheet.getLastRow();
     const combined = [];
+    const droppedChecked = [];
     const seen = {};
 
     function collectUnchecked(checkCol) {
@@ -251,7 +282,11 @@ function rolloverTasksBoardMonthIfNeeded(nowDate) {
         const checked = isCheckedValue_(vals[i][0]);
         const rawTitle = String(vals[i][1] || "");
         const trimmed = rawTitle.trim();
-        if (!trimmed || checked) continue;
+        if (!trimmed) continue;
+        if (checked) {
+          droppedChecked.push(trimmed);
+          continue;
+        }
         const key = normalizeTaskTitle_(rawTitle);
         if (!seen[key]) {
           seen[key] = true;
@@ -270,6 +305,10 @@ function rolloverTasksBoardMonthIfNeeded(nowDate) {
       sheet.getRange(1, nextMonthCheckCol + 1).setValue(expectedNextHeader);
     }
     sheet.getRange(1, thisMonthCheckCol + 1).setValue(expectedThisHeader);
+
+    if (droppedChecked.length > 0) {
+      markRemovedInLiveState_(droppedChecked, ss);
+    }
 
     return {
       rolledOver: true,
@@ -295,27 +334,446 @@ function rolloverTasksBoardMonthIfNeeded(nowDate) {
 }
 
 /**
+ * Scans all category columns on 'Tasks_Board' in one batch read and compacts any column
+ * that has a blank gap above an item, a checked item, or a stray checkbox on an empty row.
+ * Keeps native Google Sheets drag-and-drop and cell deletes tidy automatically.
+ */
+function compactAllTasksBoardGaps_(sheet) {
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow < 2 || lastCol < 2) return [];
+
+  const data = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  const headers = data[0];
+  const allRemoved = [];
+
+  for (let c = 0; c < headers.length; c += 2) {
+    const headerTitle = String(headers[c + 1] || "").trim();
+    if (!headerTitle) continue;
+
+    const kept = [];
+    const removed = [];
+    let needsWrite = false;
+    let sawBlank = false;
+
+    for (let r = 1; r < data.length; r++) {
+      const rawCheck = data[r][c];
+      const checked = isCheckedValue_(rawCheck);
+      const rawTitle = String(data[r][c + 1] || "");
+      const trimmed = rawTitle.trim();
+
+      if (!trimmed) {
+        sawBlank = true;
+        if (rawCheck !== "" && rawCheck !== null && rawCheck !== undefined) {
+          needsWrite = true;
+        }
+        continue;
+      }
+
+      const isSectionHeader = trimmed.endsWith(":");
+      if (!isSectionHeader && checked) {
+        removed.push(trimmed);
+        allRemoved.push(trimmed);
+        needsWrite = true;
+        continue;
+      }
+
+      if (sawBlank || rawCheck !== false) {
+        needsWrite = true;
+      }
+      kept.push(rawTitle);
+    }
+
+    if (needsWrite) {
+      writeBoardColumnItems_(sheet, c + 1, kept);
+    }
+  }
+
+  return allRemoved;
+}
+
+/**
+ * Reads all category columns from 'Tasks_Board' in structured column order for the
+ * Drag & Drop Kanban Board (both the Sheets popup and the On Track web app).
+ */
+function getTasksBoardColumns(ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
+  rolloverTasksBoardMonthIfNeeded(null, ss);
+
+  const sheet = ss.getSheetByName("Tasks_Board");
+  if (!sheet) return { ok: false, error: "Tasks_Board not found", columns: [] };
+
+  const lastCol = sheet.getLastColumn();
+  if (lastCol < 2) return { ok: true, columns: [] };
+
+  const lastRow = Math.max(sheet.getLastRow(), 1);
+  const data = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  const headers = data[0];
+  const columns = [];
+
+  for (let c = 0; c < headers.length; c += 2) {
+    const rawHeader = String(headers[c + 1] || "").trim();
+    if (!rawHeader) continue;
+
+    const items = [];
+    for (let r = 1; r < data.length; r++) {
+      const checked = isCheckedValue_(data[r][c]);
+      const rawTitle = String(data[r][c + 1] || "");
+      const trimmed = rawTitle.trim();
+      if (!trimmed) continue;
+      if (!trimmed.endsWith(":") && checked) continue;
+      items.push(rawTitle);
+    }
+
+    columns.push({
+      checkCol: c + 1,
+      header: rawHeader,
+      tier: normalizeTierName_(rawHeader),
+      items: items
+    });
+  }
+
+  return { ok: true, columns: columns };
+}
+
+/**
+ * Writes updated Kanban board columns back to 'Tasks_Board' and refreshes App_State.backlog
+ * (preserving pushCount and deferredFromDate metadata on existing tasks).
+ */
+function saveTasksBoardColumns(columnsPayload, ssOverride) {
+  const ss = getSpreadsheet(ssOverride);
+  const sheet = ss.getSheetByName("Tasks_Board");
+  if (!sheet) return { ok: false, error: "Tasks_Board not found" };
+
+  const cols = Array.isArray(columnsPayload) ? columnsPayload : [];
+  if (cols.length === 0) return { ok: false, error: "No columns provided" };
+
+  const lastCol = sheet.getLastColumn();
+  const headers = lastCol >= 2 ? sheet.getRange(1, 1, 1, lastCol).getValues()[0] : [];
+  const headerToCheckCol = {};
+  for (let c = 0; c < headers.length; c += 2) {
+    const h = String(headers[c + 1] || "").trim();
+    if (h) headerToCheckCol[h.toLowerCase()] = c + 1;
+  }
+
+  for (let i = 0; i < cols.length; i++) {
+    const colObj = cols[i];
+    if (!colObj) continue;
+    const hKey = String(colObj.header || "").trim().toLowerCase();
+    const checkCol = headerToCheckCol[hKey] || Number(colObj.checkCol || 0);
+    if (!checkCol || checkCol < 1 || checkCol % 2 !== 1) continue;
+
+    const cleanItems = (Array.isArray(colObj.items) ? colObj.items : [])
+      .map(function(t) { return String(t || ""); })
+      .filter(function(t) { return t.trim().length > 0; });
+
+    writeBoardColumnItems_(sheet, checkCol, cleanItems);
+  }
+
+  // Sync updated active backlog into App_State so On Track reflects moves immediately
+  let updatedState = null;
+  try {
+    const state = readLiveState(ss);
+    const boardTasks = readTasksBoard();
+    const prevMetaMap = {};
+    (state.backlog || []).forEach(function(old) {
+      if (old && old.title) {
+        prevMetaMap[normalizeTaskTitle_(old.title)] = {
+          pushCount: Number(old.pushCount || 0),
+          deferredFromDate: old.deferredFromDate || ""
+        };
+      }
+    });
+    boardTasks.forEach(function(t) {
+      const prev = prevMetaMap[normalizeTaskTitle_(t.title)];
+      if (prev) {
+        if (prev.pushCount) t.pushCount = prev.pushCount;
+        if (prev.deferredFromDate) t.deferredFromDate = prev.deferredFromDate;
+      }
+    });
+    state.backlog = boardTasks;
+    writeLiveState(state, ss);
+    updatedState = state;
+  } catch (err) {
+    Logger.log("saveTasksBoardColumns state sync error: " + err);
+  }
+
+  const fresh = getTasksBoardColumns(ss);
+  return { ok: true, columns: fresh.columns, state: updatedState };
+}
+
+/**
+ * Opens an interactive Trello-style Drag & Drop Kanban Board modal right inside Google Sheets.
+ */
+function openKanbanBoardDialog() {
+  const html = HtmlService.createHtmlOutput(buildKanbanBoardHtml_())
+    .setWidth(1180)
+    .setHeight(720);
+  SpreadsheetApp.getUi().showModalDialog(html, "On Track — Drag & Drop Tasks Board");
+}
+
+function buildKanbanBoardHtml_() {
+  return [
+    "<!DOCTYPE html><html><head><meta charset='UTF-8' />",
+    "<style>",
+    ":root{--bg:#0b0f17;--col:#121824;--card:#1a2233;--card-hover:#222c42;--border:#253047;--text:#f1f5f9;--muted:#94a3b8;--accent:#3b82f6;--green:#10b981;--amber:#f59e0b;}",
+    "*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}",
+    "body{background:var(--bg);color:var(--text);height:100vh;display:flex;flex-direction:column;overflow:hidden;}",
+    ".topbar{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;border-bottom:1px solid var(--border);background:#0f1520;gap:12px;}",
+    ".topbar-left{display:flex;align-items:center;gap:10px;}",
+    ".topbar-title{font-size:15px;font-weight:800;letter-spacing:-0.01em;}",
+    ".status-pill{font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px;background:rgba(16,185,129,0.15);color:#34d399;border:1px solid rgba(16,185,129,0.3);}",
+    ".status-pill.saving{background:rgba(59,130,246,0.16);color:#93c5fd;border-color:rgba(59,130,246,0.35);}",
+    ".status-pill.err{background:rgba(239,68,68,0.16);color:#fca5a5;border-color:rgba(239,68,68,0.35);}",
+    ".topbar-actions{display:flex;align-items:center;gap:8px;}",
+    ".btn{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:12px;font-weight:600;cursor:pointer;}",
+    ".btn:hover{background:var(--card-hover);}",
+    ".btn-undo{background:rgba(245,158,11,0.18);border-color:rgba(245,158,11,0.45);color:#fcd34d;display:none;}",
+    ".board{flex:1;display:flex;gap:12px;padding:14px 16px;overflow-x:auto;overflow-y:hidden;align-items:flex-start;}",
+    ".col{width:255px;min-width:255px;max-height:100%;background:var(--col);border:1px solid var(--border);border-radius:12px;display:flex;flex-direction:column;overflow:hidden;}",
+    ".col.drag-over{border-color:var(--accent);box-shadow:0 0 0 2px rgba(59,130,246,0.28);}",
+    ".col-head{padding:10px 12px;font-size:13px;font-weight:800;display:flex;align-items:center;justify-content:space-between;color:#fff;}",
+    ".col-count{font-size:11px;font-weight:700;background:rgba(0,0,0,0.28);padding:2px 7px;border-radius:999px;}",
+    ".col-body{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:6px;min-height:80px;}",
+    ".card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px 9px;display:flex;align-items:flex-start;gap:8px;cursor:grab;transition:background .12s,border-color .12s,opacity .12s;}",
+    ".card:hover{background:var(--card-hover);border-color:#354666;}",
+    ".card:active{cursor:grabbing;}",
+    ".card.dragging{opacity:0.35;}",
+    ".card.section-hdr{background:rgba(59,130,246,0.1);border-color:rgba(59,130,246,0.28);font-weight:700;color:#93c5fd;}",
+    ".card.sub-item{margin-left:14px;border-left:2px solid #475569;padding-left:8px;font-size:12px;color:#cbd5e1;}",
+    ".card.drop-above{box-shadow:0 -3px 0 0 var(--accent);}",
+    ".card.drop-below{box-shadow:0 3px 0 0 var(--accent);}",
+    ".chk{width:17px;height:17px;min-width:17px;margin-top:1px;border-radius:5px;border:1.5px solid #64748b;background:transparent;color:transparent;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:11px;font-weight:900;}",
+    ".chk:hover{border-color:var(--green);color:var(--green);background:rgba(16,185,129,0.12);}",
+    ".card-text{flex:1;font-size:12.5px;line-height:1.35;word-break:break-word;user-select:none;}",
+    ".star-btn{background:none;border:none;color:#475569;cursor:pointer;font-size:13px;padding:0 2px;line-height:1;}",
+    ".star-btn.on{color:var(--amber);}",
+    ".star-btn:hover{color:#fbbf24;}",
+    ".add-row{padding:8px;border-top:1px solid var(--border);display:flex;gap:6px;background:#0f1520;}",
+    ".add-input{flex:1;background:var(--card);border:1px solid var(--border);border-radius:7px;color:var(--text);padding:6px 8px;font-size:12px;outline:none;}",
+    ".add-input:focus{border-color:var(--accent);}",
+    ".add-btn{background:var(--accent);color:#fff;border:none;border-radius:7px;padding:0 10px;font-size:14px;font-weight:800;cursor:pointer;}",
+    ".empty-hint{font-size:11.5px;color:#64748b;text-align:center;padding:18px 8px;border:1px dashed #253047;border-radius:8px;}",
+    "</style></head><body>",
+    "<div class='topbar'>",
+    "  <div class='topbar-left'>",
+    "    <span class='topbar-title'>Drag any task to reorder or move between columns</span>",
+    "    <span id='statusPill' class='status-pill'>Loading...</span>",
+    "  </div>",
+    "  <div class='topbar-actions'>",
+    "    <button id='undoBtn' class='btn btn-undo' onclick='undoLastComplete()'>Undo Complete</button>",
+    "    <button class='btn' onclick='loadBoard()'>Refresh</button>",
+    "    <button class='btn' onclick='google.script.host.close()'>Done</button>",
+    "  </div>",
+    "</div>",
+    "<div id='board' class='board'></div>",
+    "<scr" + "ipt>",
+    "let columns = [];",
+    "let dragSrc = null;",
+    "let lastCompleted = null;",
+    "let undoTimer = null;",
+    "function headerColor(h){",
+    "  const s = (h||'').toLowerCase();",
+    "  if(s.startsWith('this week')) return '#1d4ed8';",
+    "  if(s.startsWith('this month')) return '#15803d';",
+    "  if(s.startsWith('next month')) return '#6d28d9';",
+    "  if(s.startsWith('general')) return '#475569';",
+    "  if(s.startsWith('bigger')) return '#b45309';",
+    "  if(s.startsWith('youtube')) return '#b91c1c';",
+    "  if(s.startsWith('computer')) return '#0f766e';",
+    "  return '#334155';",
+    "}",
+    "function setStatus(txt, cls){",
+    "  const el = document.getElementById('statusPill');",
+    "  el.textContent = txt;",
+    "  el.className = 'status-pill' + (cls ? ' ' + cls : '');",
+    "}",
+    "function loadBoard(){",
+    "  setStatus('Loading Tasks_Board...', 'saving');",
+    "  google.script.run.withSuccessHandler(function(res){",
+    "    columns = (res && res.columns) ? res.columns : [];",
+    "    render();",
+    "    setStatus('Synced with Tasks_Board', '');",
+    "  }).withFailureHandler(function(err){",
+    "    setStatus('Load failed: ' + err, 'err');",
+    "  }).getTasksBoardColumns();",
+    "}",
+    "function persistBoard(){",
+    "  setStatus('Saving to Tasks_Board...', 'saving');",
+    "  const payload = columns.map(function(c){ return { checkCol: c.checkCol, header: c.header, items: c.items }; });",
+    "  google.script.run.withSuccessHandler(function(){",
+    "    setStatus('Saved to Tasks_Board', '');",
+    "  }).withFailureHandler(function(err){",
+    "    setStatus('Save error: ' + err, 'err');",
+    "  }).saveTasksBoardColumns(payload);",
+    "}",
+    "function clearDropMarks(){",
+    "  document.querySelectorAll('.drop-above,.drop-below,.drag-over').forEach(function(el){",
+    "    el.classList.remove('drop-above','drop-below','drag-over');",
+    "  });",
+    "}",
+    "function moveItem(fromCol, fromIdx, toCol, toIdx){",
+    "  if(fromCol === toCol && (fromIdx === toIdx || fromIdx + 1 === toIdx)) return;",
+    "  const moved = columns[fromCol].items.splice(fromIdx, 1)[0];",
+    "  let insertAt = toIdx;",
+    "  if(fromCol === toCol && fromIdx < toIdx) insertAt--;",
+    "  columns[toCol].items.splice(insertAt, 0, moved);",
+    "  render();",
+    "  persistBoard();",
+    "}",
+    "function completeItem(ci, ii){",
+    "  const text = columns[ci].items.splice(ii, 1)[0];",
+    "  lastCompleted = { ci: ci, ii: ii, text: text };",
+    "  const ub = document.getElementById('undoBtn');",
+    "  ub.style.display = 'inline-block';",
+    "  if(undoTimer) clearTimeout(undoTimer);",
+    "  undoTimer = setTimeout(function(){ ub.style.display = 'none'; lastCompleted = null; }, 6000);",
+    "  render();",
+    "  persistBoard();",
+    "}",
+    "function undoLastComplete(){",
+    "  if(!lastCompleted) return;",
+    "  columns[lastCompleted.ci].items.splice(lastCompleted.ii, 0, lastCompleted.text);",
+    "  lastCompleted = null;",
+    "  document.getElementById('undoBtn').style.display = 'none';",
+    "  render();",
+    "  persistBoard();",
+    "}",
+    "function toggleStar(ci, ii){",
+    "  const cur = columns[ci].items[ii];",
+    "  if(cur.indexOf('★') !== -1){",
+    "    columns[ci].items[ii] = cur.replace(/★\\s*/g, '').replace(/\\s{2,}/g, ' ');",
+    "  } else {",
+    "    const lead = cur.match(/^(\\s*-\\s*)/);",
+    "    columns[ci].items[ii] = lead ? lead[1] + '★ ' + cur.slice(lead[1].length) : '★ ' + cur;",
+    "  }",
+    "  render();",
+    "  persistBoard();",
+    "}",
+    "function addItem(ci){",
+    "  const inp = document.getElementById('add-' + ci);",
+    "  const val = (inp.value || '').trim();",
+    "  if(!val) return;",
+    "  columns[ci].items.push(val);",
+    "  inp.value = '';",
+    "  render();",
+    "  persistBoard();",
+    "}",
+    "function render(){",
+    "  const board = document.getElementById('board');",
+    "  board.innerHTML = '';",
+    "  columns.forEach(function(col, ci){",
+    "    const colEl = document.createElement('div');",
+    "    colEl.className = 'col';",
+    "    const head = document.createElement('div');",
+    "    head.className = 'col-head';",
+    "    head.style.background = headerColor(col.header);",
+    "    head.innerHTML = '<span>' + col.header + '</span><span class=\"col-count\">' + col.items.length + '</span>';",
+    "    colEl.appendChild(head);",
+    "    const body = document.createElement('div');",
+    "    body.className = 'col-body';",
+    "    body.addEventListener('dragover', function(e){ e.preventDefault(); colEl.classList.add('drag-over'); });",
+    "    body.addEventListener('dragleave', function(e){ if(!colEl.contains(e.relatedTarget)) colEl.classList.remove('drag-over'); });",
+    "    body.addEventListener('drop', function(e){",
+    "      e.preventDefault(); clearDropMarks();",
+    "      if(!dragSrc) return;",
+    "      moveItem(dragSrc.ci, dragSrc.ii, ci, col.items.length);",
+    "      dragSrc = null;",
+    "    });",
+    "    if(col.items.length === 0){",
+    "      const empty = document.createElement('div');",
+    "      empty.className = 'empty-hint';",
+    "      empty.textContent = 'Drop tasks here';",
+    "      body.appendChild(empty);",
+    "    }",
+    "    col.items.forEach(function(rawText, ii){",
+    "      const trimmed = rawText.trim();",
+    "      const isSec = trimmed.endsWith(':');",
+    "      const isSub = /^\\s*-\\s+/.test(rawText);",
+    "      const isStar = rawText.indexOf('★') !== -1;",
+    "      const card = document.createElement('div');",
+    "      card.className = 'card' + (isSec ? ' section-hdr' : '') + (isSub ? ' sub-item' : '');",
+    "      card.draggable = true;",
+    "      card.addEventListener('dragstart', function(e){",
+    "        dragSrc = { ci: ci, ii: ii };",
+    "        card.classList.add('dragging');",
+    "        e.dataTransfer.effectAllowed = 'move';",
+    "      });",
+    "      card.addEventListener('dragend', function(){ card.classList.remove('dragging'); clearDropMarks(); dragSrc = null; });",
+    "      card.addEventListener('dragover', function(e){",
+    "        e.preventDefault(); e.stopPropagation();",
+    "        clearDropMarks();",
+    "        colEl.classList.add('drag-over');",
+    "        const rect = card.getBoundingClientRect();",
+    "        const after = (e.clientY - rect.top) > rect.height / 2;",
+    "        card.classList.add(after ? 'drop-below' : 'drop-above');",
+    "      });",
+    "      card.addEventListener('drop', function(e){",
+    "        e.preventDefault(); e.stopPropagation();",
+    "        const rect = card.getBoundingClientRect();",
+    "        const after = (e.clientY - rect.top) > rect.height / 2;",
+    "        clearDropMarks();",
+    "        if(!dragSrc) return;",
+    "        moveItem(dragSrc.ci, dragSrc.ii, ci, after ? ii + 1 : ii);",
+    "        dragSrc = null;",
+    "      });",
+    "      if(!isSec){",
+    "        const chk = document.createElement('button');",
+    "        chk.className = 'chk'; chk.title = 'Complete & remove'; chk.textContent = '✓';",
+    "        chk.onclick = function(e){ e.stopPropagation(); completeItem(ci, ii); };",
+    "        card.appendChild(chk);",
+    "      }",
+    "      const txt = document.createElement('div');",
+    "      txt.className = 'card-text';",
+    "      txt.textContent = trimmed.replace(/^★\\s*/, '');",
+    "      card.appendChild(txt);",
+    "      if(!isSec){",
+    "        const st = document.createElement('button');",
+    "        st.className = 'star-btn' + (isStar ? ' on' : ''); st.title = 'Toggle priority star'; st.textContent = '★';",
+    "        st.onclick = function(e){ e.stopPropagation(); toggleStar(ci, ii); };",
+    "        card.appendChild(st);",
+    "      }",
+    "      body.appendChild(card);",
+    "    });",
+    "    colEl.appendChild(body);",
+    "    const addRow = document.createElement('div');",
+    "    addRow.className = 'add-row';",
+    "    addRow.innerHTML = '<input id=\"add-' + ci + '\" class=\"add-input\" placeholder=\"Add task...\" /><button class=\"add-btn\" onclick=\"addItem(' + ci + ')\">+</button>';",
+    "    addRow.querySelector('input').addEventListener('keydown', function(e){ if(e.key === 'Enter') addItem(ci); });",
+    "    colEl.appendChild(addRow);",
+    "    board.appendChild(colEl);",
+    "  });",
+    "}",
+    "loadBoard();",
+    "</scr" + "ipt></body></html>"
+  ].join("\n");
+}
+
+/**
  * Simple trigger: runs whenever the spreadsheet is opened.
  * Automatically checks month rollover, cleans up any checked tasks, and adds the 'On Track' menu.
  */
-function onOpen() {
+function onOpen(e) {
+  const ss = getSpreadsheet(e && e.source);
   try {
-    rolloverTasksBoardMonthIfNeeded();
-    cleanupCompletedOnTasksBoard();
-  } catch (e) {
-    // Keep menu creation resilient even if sheet is busy
+    rolloverTasksBoardMonthIfNeeded(null, ss);
+    cleanupCompletedOnTasksBoard(ss);
+  } catch (err) {
+    Logger.log("onOpen maintenance error: " + err);
   }
 
   try {
     SpreadsheetApp.getUi()
       .createMenu("On Track")
+      .addItem("Open Drag & Drop Board", "openKanbanBoardDialog")
+      .addSeparator()
       .addItem("Plan Today Now", "runDailyMaintenanceMenu")
       .addItem("Remove Checked Tasks", "runCleanupMenu")
       .addItem("Check / Run Month Rollover", "runMonthRolloverMenu")
       .addSeparator()
       .addItem("Install Auto Daily Trigger (4 AM)", "setupOnTrackAutomation")
       .addToUi();
-  } catch (e) {
+  } catch (err) {
     // Ignore when called outside UI context
   }
 }
@@ -323,7 +781,7 @@ function onOpen() {
 /**
  * Simple trigger: runs immediately when any cell is edited in Google Sheets.
  * - Checking any task checkbox on 'Tasks_Board' removes the task and shifts that column up cleanly.
- * - Typing a new task into a title column automatically adds an unchecked checkbox to its left.
+ * - Typing, clearing, or natively dragging tasks automatically adds checkboxes and closes any blank gaps.
  */
 function onEdit(e) {
   if (!e || !e.range) return;
@@ -334,8 +792,10 @@ function onEdit(e) {
   const col = e.range.getColumn();
   if (row < 2) return;
 
-  // Case 1: Checkbox column (odd columns: A, C, E, G, I, K, M, O, Q)
-  if (col % 2 === 1) {
+  const ss = getSpreadsheet(e.source);
+
+  // Case 1: Single checkbox clicked (odd columns: A, C, E, G, I, K, M, O, Q)
+  if (col % 2 === 1 && e.range.getNumRows() === 1 && e.range.getNumColumns() === 1) {
     const val = e.range.getValue();
     if (!isCheckedValue_(val)) return;
 
@@ -356,39 +816,15 @@ function onEdit(e) {
 
     // Mirror completion into App_State backlog so On Track reflects it right away
     if (removed.length > 0) {
-      try {
-        const state = readLiveState();
-        if (state && Array.isArray(state.backlog)) {
-          const removedSet = {};
-          removed.forEach(function(t) { removedSet[normalizeTaskTitle_(t)] = true; });
-          const todayKey = getLocalDateKey(new Date());
-          let changed = false;
-          state.backlog.forEach(function(item) {
-            if (item && item.status !== "Completed" && removedSet[normalizeTaskTitle_(item.title)]) {
-              item.status = "Completed";
-              item.completedDate = todayKey;
-              changed = true;
-            }
-          });
-          if (changed) writeLiveState(state);
-        }
-      } catch (err) {}
+      markRemovedInLiveState_(removed, ss);
     }
     return;
   }
 
-  // Case 2: Task title column (even columns: B, D, F, H, J, L, N, P, R)
-  if (col % 2 === 0 && e.range.getNumRows() === 1 && e.range.getNumColumns() === 1) {
-    const newText = String(e.range.getValue() || "").trim();
-    const checkCell = sheet.getRange(row, col - 1);
-    if (newText) {
-      checkCell.insertCheckboxes();
-      if (checkCell.getValue() === "" || checkCell.getValue() === null) {
-        checkCell.setValue(false);
-      }
-    } else {
-      checkCell.clearContent();
-    }
+  // Case 2: Task title edit, delete, paste, or native cell drag-and-drop -> auto-close gaps & ensure checkboxes
+  const removed = compactAllTasksBoardGaps_(sheet);
+  if (removed.length > 0) {
+    markRemovedInLiveState_(removed, ss);
   }
 }
 
@@ -715,7 +1151,8 @@ function replanToday() {
   }
 
   if (isWorkday) {
-    addB("4:20 - 5:15 AM", "Morning Routine (Feed Dogs, 20m Stretch, Calisthenics, Coffee)", true);
+    addB("4:20 - 4:50 AM", "Morning Routine (Feed Dogs, Coffee)", true);
+    addB("4:50 - 5:15 AM", "Morning Pushups", true);
     addB("5:15 - 6:00 AM", "Commute to Work", true);
     addB("6:00 AM - 2:30 PM", "Work", true);
     addB("2:30 - 3:15 PM", "Commute Home", true);
@@ -732,7 +1169,8 @@ function replanToday() {
     addB("6:35 - 7:20 PM", isAbDay ? "Evening Peloton Ride, Stretch, Ab Class & Check-In" : "Evening Peloton Ride, Stretch & 7:05 PM Check-In", true);
     addB("8:30 PM", "Wind Down & Sleep", true);
   } else if (isSat) {
-    addB("7:00 - 8:30 AM", "Off-Day Morning Routine (Feed Dogs, 20m Stretch, Calisthenics, Coffee)", true);
+    addB("7:00 - 8:00 AM", "Off-Day Morning Routine (Feed Dogs, Coffee)", true);
+    addB("8:00 - 8:30 AM", "Morning Pushups", true);
     const deepTask = pickTopTask(wx.isRainy, "deep_work", dow);
     if (deepTask) addB("8:30 AM - 12:30 PM", "4-Hr Deep Work: " + deepTask.title, false, deepTask);
     addB("12:30 - 2:00 PM", "Workshop Tidy & Project Reset", true);
@@ -746,7 +1184,8 @@ function replanToday() {
     addB("8:30 PM", "Wind Down & Sleep", true);
   } else {
     // Friday or Sunday Off-Day
-    addB("7:00 - 8:30 AM", "Off-Day Morning Routine (Feed Dogs, 20m Stretch, Calisthenics, Coffee)", true);
+    addB("7:00 - 8:00 AM", "Off-Day Morning Routine (Feed Dogs, Coffee)", true);
+    addB("8:00 - 8:30 AM", "Morning Pushups", true);
     const amTask = pickTopTask(wx.isRainy, "general", dow);
     if (amTask) addB("8:30 - 11:30 AM", amTask.tier + ": " + amTask.title, false, amTask);
     addB("11:30 AM - 1:00 PM", "Daytime Buffer & Errand Prep", true);
@@ -802,13 +1241,58 @@ function replanRollingWeek() {
   return replanToday();
 }
 
+function migrateMorningRoutineBlocks_(dayObj) {
+  if (!dayObj || !Array.isArray(dayObj.blocks)) return false;
+  let changed = false;
+  const hasPushupsBlock = dayObj.blocks.some(function(b) {
+    return /morning\s+pushups/i.test(String((b && b.task) || ""));
+  });
+
+  for (let i = 0; i < dayObj.blocks.length; i++) {
+    const b = dayObj.blocks[i];
+    const task = String((b && b.task) || "");
+    if (/morning\s+routine\s*\([^)]*(stretch|calisthenics)/i.test(task)) {
+      const isOffDay = /^off-day/i.test(task) || (dayObj.dayType && dayObj.dayType !== "Workday");
+      b.task = isOffDay ? "Off-Day Morning Routine (Feed Dogs, Coffee)" : "Morning Routine (Feed Dogs, Coffee)";
+      b.time = isOffDay ? "7:00 - 8:00 AM" : "4:20 - 4:50 AM";
+      changed = true;
+
+      if (!hasPushupsBlock) {
+        dayObj.blocks.splice(i + 1, 0, {
+          row: i + 2,
+          time: isOffDay ? "8:00 - 8:30 AM" : "4:50 - 5:15 AM",
+          task: "Morning Pushups",
+          completed: false,
+          recurring: true,
+          pushCount: 0,
+          backlogId: "",
+          metricKeys: []
+        });
+      }
+      break;
+    }
+  }
+
+  if (changed) {
+    dayObj.blocks.forEach(function(b, idx) { b.row = idx + 1; });
+  }
+  return changed;
+}
+
 function ensureStateHasToday(stateObj) {
   const todayKey = getLocalDateKey(new Date());
   if (!stateObj || !stateObj.days || !stateObj.days[todayKey]) {
     return replanToday();
   }
+  let dirty = false;
+  if (migrateMorningRoutineBlocks_(stateObj.days[todayKey])) {
+    dirty = true;
+  }
   if (stateObj.activeDay !== todayKey) {
     stateObj.activeDay = todayKey;
+    dirty = true;
+  }
+  if (dirty) {
     writeLiveState(stateObj);
   }
   return stateObj;
@@ -891,6 +1375,13 @@ function doGet(e) {
       .setMimeType(ContentService.MimeType.JSON);
   }
 
+  if (params.api === "board") {
+    const boardRes = getTasksBoardColumns();
+    return ContentService
+      .createTextOutput(JSON.stringify(boardRes))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
   if (params.api === "state") {
     const state = ensureStateHasToday(readLiveState());
     return ContentService
@@ -927,6 +1418,10 @@ function doPost(e) {
     if (payload.action === "replan") {
       const updated = replanToday();
       return ContentService.createTextOutput(JSON.stringify({ ok: true, state: updated })).setMimeType(ContentService.MimeType.JSON);
+    }
+    if (payload.action === "save-board") {
+      const res = saveTasksBoardColumns(payload.columns);
+      return ContentService.createTextOutput(JSON.stringify(res)).setMimeType(ContentService.MimeType.JSON);
     }
     if (payload.action === "log-sheet") {
       const res = syncDayToDatabaseTabs(payload.dayKey, payload.state);

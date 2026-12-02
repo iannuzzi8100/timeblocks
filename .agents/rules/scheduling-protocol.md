@@ -61,6 +61,7 @@ All long-term rules, schedules, goals, and logs live in the **[Gemini Spark Work
 * **Task & Errand Rules:**
   * **No Emojis:** Never use emojis in schedules or Google Tasks.
   * **No Fatigue Questions:** Never ask about fatigue, energy, or soreness during evening check-ins.
+  * **Apps Script Delivery:** Whenever delivering an updated `.gs` file (such as `Code.gs`) to upload to Google Apps Script, always embed a compact inline 1-click **Copy All / Download `.gs`** HTML widget (`<agent-embed>` using `generative_ui`) so Derek can copy or download the full file in one click without having to select text in the sidebar.
   * **Haircuts:** Haircut place is closed Mondays—schedule haircuts Tue–Sat only.
   * **Multi-Tier Google Tasks Priority:**
     1. `This week` (weekday daytime gaps before 5:00 PM; starred items first)
